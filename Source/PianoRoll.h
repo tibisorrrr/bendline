@@ -34,6 +34,18 @@ public:
         repaint();
     }
 
+    void centerOnNotes()
+    {
+        const auto& ns = proc.pattern().notes;
+        if (ns.empty()) return;
+        double sum = 0;
+        for (auto& n : ns) sum += n.pitch;
+        topPitch = sum / (double) ns.size() + getHeight() / rowH * 0.5;
+        viewStart = 0.0;
+        clampView();
+        repaint();
+    }
+
     void paint (juce::Graphics& g) override;
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;

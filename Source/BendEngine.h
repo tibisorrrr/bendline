@@ -162,6 +162,22 @@ inline int toBend14 (float semis, int range)
     return (int) std::clamp<long> (v, 0, 16383);
 }
 
+// FL piano-roll mode: notes arrive from the host, BendLine adds the bends.
+struct InNote
+{
+    int sample = 0;
+    bool on = true;
+    int pitch = 60;
+    int velocity = 100;
+};
+
+struct Learned // a note FL played: where it starts inside the loop and how long it was
+{
+    int pitch = 60;
+    double startLocal = 0.0;
+    double length = 1.0;
+};
+
 class Sequencer
 {
 public:
@@ -171,6 +187,7 @@ public:
     {
         out.reserve (kMaxEvents + 64);
         active.reserve (256);
+        learned.reserve (300);
         resetState();
     }
 
@@ -178,6 +195,7 @@ public:
     {
         active.clear();
         out.clear();
+        learned.clear();
         wasPlaying = false;
         lastEnd = 0.0;
         for (auto& b : lastBend) b = -1;
@@ -228,6 +246,152 @@ public:
             s = e;
         }
 
+        finish();
+    }
+
+    // Notes come from the host (FL piano roll). Bends come from the learned lines in 'pat'.
+    void processFollow (const Pattern* pat, const Config& cfg, const InNote* in, int nIn, bool playing, double ppq0, double bpm, double sr, int n)
+    {
+        out.clear();
+        learned.clear();
+        n_ = std::max (1, n);
+        const double spb = bpm > 0.0 && sr > 0.0 ? sr * 60.0 / bpm : 0.0;
+        const bool timed = playing && spb > 0.0;
+        const double L = std::max (0.25, cfg.lengthBeats);
+        const bool smooth = pat != nullptr && pat->smooth;
+
+        double start = ppq0;
+        if (timed)
+        {
+            if (wasPlaying && std::fabs (ppq0 - lastEnd) < 0.05) start = lastEnd;
+            else if (wasPlaying) flushAll (0);
+            if (! wasPlaying)
+            {
+                for (auto& b : lastBend) b = -1;
+                if (cfg.sendRpn) sendRpn (cfg);
+            }
+            lastEnd = start + (double) n_ / spb;
+        }
+        else if (wasPlaying)
+            flushAll (0);
+        wasPlaying = timed;
+
+        auto at = [&] (int sample) { return timed ? start + (double) sample / spb : 0.0; };
+
+        for (int i = 0; i < nIn; ++i)
+        {
+            const auto& e = in[i];
+            const int sp = std::clamp (e.sample, 0, n_ - 1);
+            if (e.on)
+            {
+                Active ac {};
+                ac.pitch = std::clamp (e.pitch, 0, 127);
+                ac.velocity = std::clamp (e.velocity, 1, 127);
+                ac.startL = at (sp);
+                ac.endL = 1e300;
+                ac.live = timed;
+                ac.keyLocal = timed ? std::fmod (ac.startL, L) : 0.0;
+                ac.ch = pickChannel (cfg);
+                ac.id = 0;
+                ac.lastV = 0.f;
+                ac.offSent = false;
+                if (timed && pat != nullptr)
+                    for (auto& nt : pat->notes)
+                    {
+                        if (nt.pitch != ac.pitch) continue;
+                        double d = std::fabs (nt.start - ac.keyLocal);
+                        d = std::min (d, L - d);
+                        if (d < 0.03) { ac.id = nt.id; ac.lastV = interpBend (nt.bend, 0.0, smooth); break; }
+                    }
+                const int bv = toBend14 (ac.lastV, cfg.bendRange);
+                if (lastBend[ac.ch] != bv)
+                {
+                    push (sp, kBend, ac.ch, bv, 0);
+                    lastBend[ac.ch] = bv;
+                }
+                push (sp, kOn, ac.ch, ac.pitch, ac.velocity);
+                active.push_back (ac);
+            }
+            else
+            {
+                for (auto& a : active)
+                    if (! a.offSent && a.pitch == e.pitch)
+                    {
+                        push (sp, kOff, a.ch, a.pitch, 0);
+                        a.offSent = true;
+                        a.endL = at (sp);
+                        if (a.live && learned.size() < 256)
+                            learned.push_back ({ a.pitch, a.keyLocal, std::max (kMinNoteLen, a.endL - a.startL) });
+                        break;
+                    }
+            }
+        }
+
+        if (timed && ! active.empty())
+        {
+            const double a0 = start, b0 = lastEnd;
+            long k = (long) std::ceil (a0 * kTicksPerBeat - 1e-9);
+            for (;; ++k)
+            {
+                const double t = (double) k / kTicksPerBeat;
+                if (t >= b0 - 1e-12) break;
+                int best[16];
+                for (auto& v : best) v = -1;
+                for (int i = 0; i < (int) active.size(); ++i)
+                {
+                    auto& x = active[(size_t) i];
+                    if (x.live && x.startL <= t && t < x.endL)
+                        if (best[x.ch] < 0 || x.startL >= active[(size_t) best[x.ch]].startL) best[x.ch] = i;
+                }
+                for (int c = 0; c < 16; ++c)
+                {
+                    if (best[c] < 0) continue;
+                    auto& x = active[(size_t) best[c]];
+                    if (x.id == 0) continue;
+                    if (const Note* nt = pat != nullptr ? pat->find (x.id) : nullptr)
+                        x.lastV = interpBend (nt->bend, t - x.startL, smooth);
+                    const int bv = toBend14 (x.lastV, cfg.bendRange);
+                    if (bv != lastBend[c])
+                    {
+                        const int sp = (int) std::clamp<long> (std::lround ((t - start) * spb), 0, n_ - 1);
+                        push (sp, kBend, c, bv, 0);
+                        lastBend[c] = bv;
+                    }
+                }
+            }
+        }
+
+        size_t w = 0;
+        for (size_t i = 0; i < active.size(); ++i)
+            if (! active[i].offSent) active[w++] = active[i];
+        active.resize (w);
+        finish();
+    }
+
+    const std::vector<Learned>& learnedNotes() const { return learned; }
+
+private:
+    struct Active
+    {
+        int id, pitch, ch, velocity;
+        double startL, endL;
+        float lastV;
+        bool offSent;
+        bool live = true;
+        double keyLocal = 0.0;
+    };
+
+    std::vector<Ev> out;
+    std::vector<Active> active;
+    std::vector<Learned> learned;
+    bool wasPlaying = false;
+    double lastEnd = 0.0;
+    int lastBend[16];
+    int nextCh = 0;
+    int n_ = 1;
+
+    void finish()
+    {
         for (size_t i = 1; i < out.size(); ++i) // stable insertion sort
         {
             Ev x = out[i];
@@ -240,23 +404,6 @@ public:
             out[j] = x;
         }
     }
-
-private:
-    struct Active
-    {
-        int id, pitch, ch, velocity;
-        double startL, endL;
-        float lastV;
-        bool offSent;
-    };
-
-    std::vector<Ev> out;
-    std::vector<Active> active;
-    bool wasPlaying = false;
-    double lastEnd = 0.0;
-    int lastBend[16];
-    int nextCh = 0;
-    int n_ = 1;
 
     void push (int sample, int kind, int ch, int d1, int d2)
     {

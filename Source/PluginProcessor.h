@@ -1,16 +1,17 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include <array>
 #include <atomic>
 #include <memory>
 
 #include "BendEngine.h"
 
-class BendLineProcessor : public juce::AudioProcessor
+class BendLineProcessor : public juce::AudioProcessor, public juce::ChangeBroadcaster
 {
 public:
     BendLineProcessor();
-    ~BendLineProcessor() override = default;
+    ~BendLineProcessor() override;
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
@@ -43,6 +44,19 @@ public:
 
     juce::AudioProcessorValueTreeState apvts;
 
+    // ---- hosting: the synth lives inside BendLine, so no MIDI routing is needed ----
+    void loadHostedFile (const juce::File& vst3, const juce::MemoryBlock& state = {});
+    void unloadHosted();
+    juce::AudioPluginInstance* hostedInstance() { return hosted.get(); }
+    juce::String hostedName() const { return hostedNameStr; }
+    juce::String hostStatus() const { return hostStatusStr; }
+    std::function<void()> beforeHostedUnload; // the editor closes the synth window here
+
+    // FL piano-roll mode: notes FL plays are learned here so you can draw bends on them
+    void drainLearned();
+    bool followMode() const { return juce::roundToInt (raw ("source")) == 0; }
+    std::atomic<int> learnSerial { 0 };
+
     // ---- read by the editor ----
     std::atomic<double> hostPpq { 0.0 };
     std::atomic<bool> hostPlaying { false };
@@ -65,6 +79,32 @@ private:
 
     bl::Sequencer seq;
     double sampleRate = 44100.0;
+    int blockSize = 512;
+
+    juce::AudioPluginFormatManager formatManager;
+    juce::SpinLock hostLock;
+    std::unique_ptr<juce::AudioPluginInstance> hosted;
+    juce::AudioBuffer<float> scratch;
+    juce::MidiBuffer hostMidi;
+    juce::String hostedNameStr, hostStatusStr, hostedPathStr;
+    std::shared_ptr<bool> alive = std::make_shared<bool> (true);
+    int loadToken = 0;
+    void prepareHosted (juce::AudioPluginInstance&);
+
+    static constexpr int kMaxIn = 2048;
+    std::vector<bl::InNote> inNotes;
+    juce::MidiBuffer thru;
+    static constexpr int kFifoSize = 512;
+    juce::AbstractFifo learnFifo { kFifoSize };
+    std::array<bl::Learned, (size_t) kFifoSize> learnBuf;
+
+    struct LearnTimer : juce::Timer
+    {
+        explicit LearnTimer (BendLineProcessor& o) : owner (o) {}
+        void timerCallback() override { owner.drainLearned(); }
+        BendLineProcessor& owner;
+    };
+    LearnTimer learnTimer { *this };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (BendLineProcessor)
 };

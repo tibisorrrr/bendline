@@ -148,6 +148,14 @@ void PianoRoll::paint (juce::Graphics& g)
                 }
         }
 
+        if (pat.notes.empty() && proc.followMode())
+        {
+            g.setColour (kDim);
+            g.setFont (15.f);
+            g.drawFittedText ("Press play in FL Studio.\nThe notes of your piano roll appear here the first time they play.\nThen use the BEND tool to draw a line on each note.",
+                              (int) keyW, 0, (int) (w - keyW), (int) h, juce::Justification::centred, 4);
+        }
+
         // ---- playhead
         if (proc.hostPlaying.load())
         {
@@ -235,6 +243,7 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
         const int id = hitNote (e.position);
         if (id == 0) { select (0); return; }
         select (id);
+        if (proc.followMode()) return; // notes belong to FL's piano roll: only select them here
         orig = *pat.find (id);
         downBeat = xToBeat (e.position.x);
         downRow = yToRow (e.position.y);
@@ -338,7 +347,7 @@ void PianoRoll::mouseUp (const juce::MouseEvent&)
 
 void PianoRoll::mouseDoubleClick (const juce::MouseEvent& e)
 {
-    if (tool != Tool::Note || e.position.x < keyW || hitNote (e.position) != 0) return;
+    if (proc.followMode() || tool != Tool::Note || e.position.x < keyW || hitNote (e.position) != 0) return;
     double s = xToBeat (e.position.x);
     s = grid > 0.0 ? std::floor (s / grid + 1e-9) * grid : s;
     if (s < 0.0 || s >= L()) return;

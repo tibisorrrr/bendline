@@ -1,9 +1,8 @@
 # BendLine
-Draw notes and pitch-bend lines on a piano grid. BendLine plays them as MIDI (notes + pitch bend) into any synth
-(Xpand!2, Triton, Omnisphere ...). Loops with the FL Studio transport.
+Draw pitch-bend lines on the notes of your FL Studio piano roll. The synth (Xpand!2, Triton, Omnisphere ... VST3 only)
+is loaded INSIDE BendLine, so there is no MIDI routing to set up.
 
-FL Studio setup
-1. Load BendLine as an instrument. Open its Wrapper settings (gear icon) > Settings tab > set Output port to 1.
-2. On the synth's channel: Wrapper settings > Input port 1.
-3. Set the synth's pitch bend range (e.g. 12) and set the same number in BendLine "Synth bend range".
-4. Press play in FL. BendLine loops its drawing over the chosen loop length.
+1. Add BendLine as an instrument in FL. Click "Choose instrument..." and pick your synth. "Open synth window" shows the synth to pick a sound.
+2. Write your notes in FL's piano roll for the BendLine channel. Set Loop = your pattern length.
+3. Press play once: the notes appear in BendLine. Use the BEND tool to draw a line on each note.
+4. Set the synth's own pitch bend range (e.g. 12) and the same number in "Synth bend range".

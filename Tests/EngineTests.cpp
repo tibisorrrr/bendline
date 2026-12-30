@@ -226,9 +226,117 @@ static void testFuzz()
     }
 }
 
+static void testFollow()
+{
+    // learned line: note C4 at beat 1 of a 4-beat loop, 2 beats long, rising to +2
+    Pattern p; Note n; n.start = 1.0; n.length = 2.0; n.pitch = 60; n.bend = { { 0, 0.f }, { 2, 2.f } }; p.add (n);
+    Config c; c.lengthBeats = 4; c.bendRange = 2;
+    const double bpm = 120, sr = 48000, spb = 24000;
+    auto go = [&] (Sequencer& s, const std::vector<std::vector<InNote>>& perBlock, double ppq0, int block, Sink& k, std::vector<Learned>* learn)
+    {
+        double ppq = ppq0;
+        for (size_t b = 0; b < perBlock.size(); ++b)
+        {
+            s.processFollow (&p, c, perBlock[b].data(), (int) perBlock[b].size(), true, ppq, bpm, sr, block);
+            k.add (s, (double) (b * block));
+            if (learn) for (auto& l : s.learnedNotes()) learn->push_back (l);
+            ppq += block / spb;
+        }
+    };
+    const int block = 4800; // 0.2 beat
+    std::vector<std::vector<InNote>> blocks (80);
+    blocks[5].push_back ({ 0, true, 60, 100 });      // beat 1.0
+    blocks[15].push_back ({ 0, false, 60, 0 });      // beat 3.0
+    blocks[20].push_back ({ 100, true, 67, 80 });    // unknown note (no line)
+    blocks[25].push_back ({ 100, false, 67, 0 });
+    Sequencer s; Sink k; std::vector<Learned> learn;
+    go (s, blocks, 0.0, block, k, &learn);
+    int on60 = 0, off60 = 0, on67 = 0, off67 = 0, bendsAfter = 0, lastBendVal = 8192;
+    double on60t = 0, off60t = 0;
+    for (auto& [t, e] : k.all)
+    {
+        if (e.kind == kOn && e.d1 == 60) { ++on60; on60t = t; }
+        if (e.kind == kOff && e.d1 == 60) { ++off60; off60t = t; }
+        if (e.kind == kOn && e.d1 == 67) ++on67;
+        if (e.kind == kOff && e.d1 == 67) ++off67;
+        if (e.kind == kBend && t > on60t && on60 == 1 && off60 == 0) { ++bendsAfter; lastBendVal = e.d1; }
+    }
+    CHECK (on60 == 1 && off60 == 1 && on67 == 1 && off67 == 1);
+    CHECK (bendsAfter > 10 && lastBendVal > 16383 - 300);       // the line was applied while the note was held
+    CHECK (std::fabs (on60t - 24000 * 1.0) < 2 && std::fabs (off60t - 24000 * 3.0) < 2);
+    CHECK (learn.size() == 2);
+    CHECK (learn[0].pitch == 60 && std::fabs (learn[0].startLocal - 1.0) < 0.01 && std::fabs (learn[0].length - 2.0) < 0.01);
+    // the unknown note got no bend of its own
+    bool bendDuring67 = false;
+    for (auto& [t, e] : k.all) if (e.kind == kBend && t > 24000 * 4.0 + 1000 && t < 24000 * 5.0 && e.d1 != 8192) bendDuring67 = true;
+    CHECK (! bendDuring67);
+    // second loop pass hits the same slot (start 5.0 = local 1.0)
+    std::vector<std::vector<InNote>> b2 (80);
+    b2[25].push_back ({ 0, true, 60, 100 });
+    Sequencer s2; Sink k2; go (s2, b2, 0.0, block, k2, nullptr);
+    int bends2 = 0; for (auto& [t, e] : k2.all) if (e.kind == kBend && e.d1 > 8192) ++bends2;
+    CHECK (bends2 > 10);
+    // stopped transport: notes pass straight through, no bend, no learning
+    Sequencer s3;
+    InNote on { 10, true, 60, 90 }, off { 20, false, 60, 0 };
+    s3.processFollow (&p, c, &on, 1, false, 0.0, bpm, sr, 256);
+    int o = 0; for (auto& e : s3.events()) if (e.kind == kOn) ++o;
+    s3.processFollow (&p, c, &off, 1, false, 0.0, bpm, sr, 256);
+    int f = 0; for (auto& e : s3.events()) if (e.kind == kOff) ++f;
+    CHECK (o == 1 && f == 1 && s3.learnedNotes().empty());
+    // transport stops while a note is held: it is closed
+    Sequencer s4; InNote on2 { 0, true, 60, 90 };
+    s4.processFollow (&p, c, &on2, 1, true, 4.0, bpm, sr, 256);
+    s4.processFollow (&p, c, nullptr, 0, false, 4.0, bpm, sr, 256);
+    int f4 = 0; for (auto& e : s4.events()) if (e.kind == kOff) ++f4;
+    CHECK (f4 == 1);
+    // channel per note: off goes to the channel the note-on used
+    Config cm = c; cm.multi = true; Sequencer s5;
+    InNote two[2] = { { 0, true, 60, 90 }, { 1, true, 64, 90 } };
+    s5.processFollow (&p, cm, two, 2, true, 0.0, bpm, sr, 256);
+    int ch60 = -1, ch64 = -1; for (auto& e : s5.events()) if (e.kind == kOn) (e.d1 == 60 ? ch60 : ch64) = e.ch;
+    InNote offs[2] = { { 0, false, 64, 0 }, { 1, false, 60, 0 } };
+    s5.processFollow (&p, cm, offs, 2, true, 256 / spb, bpm, sr, 256);
+    bool okOff = true; for (auto& e : s5.events()) if (e.kind == kOff) okOff = okOff && e.ch == (e.d1 == 60 ? ch60 : ch64);
+    CHECK (ch60 != ch64 && okOff);
+}
+
+static void testFollowFuzz()
+{
+    std::mt19937 rng (11);
+    for (int round = 0; round < 30; ++round)
+    {
+        Pattern p; Note n; n.start = 0.5; n.length = 1.5; n.pitch = 60; n.bend = { { 0, 0.f }, { 1.5, 3.f } }; p.add (n);
+        Config c; c.multi = rng() & 1; c.lengthBeats = 4; c.bendRange = 4; c.channel = rng() % 16;
+        Sequencer s; double ppq = 0; const int block = 1 + (int) (rng() % 2000);
+        std::map<std::pair<int,int>, int> held; std::vector<InNote> in; bool ok = true; int ons = 0, offs = 0;
+        for (int b = 0; b < 400; ++b)
+        {
+            in.clear();
+            if (rng() % 4 == 0 && block > 4) { InNote e; e.sample = (int) (rng() % (unsigned) block); e.on = true; e.pitch = 58 + (int) (rng() % 4); in.push_back (e); }
+            if (rng() % 4 == 0 && block > 8) { InNote e; e.sample = (int) (rng() % (unsigned) block); e.on = false; e.pitch = 58 + (int) (rng() % 4); in.push_back (e); }
+            std::sort (in.begin(), in.end(), [] (const InNote& a, const InNote& b2) { return a.sample < b2.sample; });
+            const bool playing = (b % 97) < 90;
+            s.processFollow (&p, c, in.data(), (int) in.size(), playing, ppq, 120, 44100, block);
+            if (playing) ppq += block / 22050.0;
+            for (auto& e : s.events())
+            {
+                if (e.kind == kOn) { held[{ e.ch, e.d1 }]++; ++ons; }
+                if (e.kind == kOff) { held[{ e.ch, e.d1 }]--; ++offs; }
+                if (e.kind == kBend && (e.d1 < 0 || e.d1 > 16383)) ok = false;
+            }
+        }
+        // finish: stop transport, and release anything still held by the host
+        s.processFollow (&p, c, nullptr, 0, false, ppq, 120, 44100, block);
+        for (auto& e : s.events()) { if (e.kind == kOff) held[{ e.ch, e.d1 }]--; }
+        for (auto& [key, v] : held) if (v > 0) ok = false; // a note-on must never be left without an off
+        CHECK (ok);
+    }
+}
+
 int main()
 {
-    testEval(); testSerialize(); testSingleNote(); testLoopAndStop(); testDeleteWhilePlaying(); testMulti(); testRpn(); testFuzz();
+    testEval(); testSerialize(); testSingleNote(); testLoopAndStop(); testDeleteWhilePlaying(); testMulti(); testRpn(); testFuzz(); testFollow(); testFollowFuzz();
     std::printf ("EngineTests: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

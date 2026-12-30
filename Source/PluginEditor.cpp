@@ -46,6 +46,15 @@ BendLineEditor::BendLineEditor (BendLineProcessor& p) : juce::AudioProcessorEdit
         roll.changed();
     };
 
+    label ("Instrument");
+    for (auto* b : { &instBtn, &showBtn, &unloadBtn }) addAndMakeVisible (*b);
+    instBtn.onClick = [this] { chooseInstrument(); };
+    showBtn.onClick = [this] { toggleSynthWindow(); };
+    unloadBtn.onClick = [this] { proc.unloadHosted(); };
+    proc.beforeHostedUnload = [this] { synthWindow.reset(); };
+    proc.addChangeListener (this);
+    refreshHostUi();
+
     label ("Grid");
     gridBox.addItemList ({ "1/4", "1/8", "1/16", "1/32", "Off" }, 1);
     gridBox.setSelectedId (3, juce::dontSendNotification);
@@ -68,6 +77,17 @@ BendLineEditor::BendLineEditor (BendLineProcessor& p) : juce::AudioProcessorEdit
         roll.changed();
     };
     addAndMakeVisible (smoothBtn);
+
+    label ("Notes from");
+    sourceBox.addItemList ({ "FL piano roll", "BendLine's own notes" }, 1);
+    addAndMakeVisible (sourceBox);
+    sourceAtt = std::make_unique<CA> (proc.apvts, "source", sourceBox);
+    sourceBox.onChange = [this]
+    {
+        if (proc.followMode()) { bendBtn.setToggleState (true, juce::dontSendNotification); setTool (true); }
+        updateHint();
+        roll.repaint();
+    };
 
     label ("Synth bend range (+/- semitones)");
     rangeSlider.setSliderStyle (juce::Slider::IncDecButtons);
@@ -136,16 +156,90 @@ BendLineEditor::BendLineEditor (BendLineProcessor& p) : juce::AudioProcessorEdit
         if (n != nullptr) velSlider.setValue (n->velocity, juce::dontSendNotification);
     };
 
+    if (proc.followMode()) { bendBtn.setToggleState (true, juce::dontSendNotification); setTool (true); }
+    roll.centerOnNotes();
     setResizable (true, true);
-    setResizeLimits (920, 520, 2000, 1200);
-    setSize (1040, 660);
+    setResizeLimits (980, 560, 2000, 1200);
+    setSize (1040, 700);
     startTimerHz (30);
 }
 
 BendLineEditor::~BendLineEditor()
 {
     stopTimer();
+    proc.removeChangeListener (this);
+    proc.beforeHostedUnload = nullptr;
+    synthWindow.reset();
     setLookAndFeel (nullptr);
+}
+
+void BendLineEditor::changeListenerCallback (juce::ChangeBroadcaster*) { refreshHostUi(); }
+
+void BendLineEditor::refreshHostUi()
+{
+    const bool has = proc.hostedInstance() != nullptr;
+    const auto status = proc.hostStatus();
+    instBtn.setButtonText (status.isNotEmpty() ? status : has ? proc.hostedName() + "  (click to change)" : "Choose instrument...");
+    showBtn.setEnabled (has);
+    unloadBtn.setEnabled (has);
+    showBtn.setButtonText (synthWindow != nullptr ? "Close synth window" : "Open synth window");
+}
+
+void BendLineEditor::toggleSynthWindow()
+{
+    if (synthWindow != nullptr) { synthWindow.reset(); refreshHostUi(); return; }
+    if (auto* inst = proc.hostedInstance())
+        if (inst->hasEditor())
+            if (auto* ed = inst->createEditorIfNeeded())
+            {
+                synthWindow = std::make_unique<HostWindow> (proc.hostedName(), ed, [this] { synthWindow.reset(); refreshHostUi(); });
+                refreshHostUi();
+            }
+}
+
+void BendLineEditor::chooseInstrument()
+{
+    juce::Array<juce::File> files;
+    juce::Array<juce::File> roots;
+    roots.add (juce::File ("C:\\Program Files\\Common Files\\VST3"));
+    roots.add (juce::File::getSpecialLocation (juce::File::userHomeDirectory).getChildFile ("AppData/Local/Programs/Common/VST3"));
+    for (auto& root : roots)
+    {
+        if (! root.isDirectory()) continue;
+        root.findChildFiles (files, juce::File::findFilesAndDirectories, false, "*.vst3");
+        juce::Array<juce::File> subs;
+        root.findChildFiles (subs, juce::File::findDirectories, false, "*");
+        for (auto& d : subs)
+            if (! d.hasFileExtension ("vst3")) d.findChildFiles (files, juce::File::findFilesAndDirectories, false, "*.vst3");
+    }
+    juce::PopupMenu menu;
+    std::sort (files.begin(), files.end(), [] (const juce::File& a, const juce::File& b) { return a.getFileName().compareIgnoreCase (b.getFileName()) < 0; });
+    auto list = std::make_shared<juce::Array<juce::File>> ();
+    for (auto& f : files)
+    {
+        const auto n = f.getFileNameWithoutExtension();
+        if (n.containsIgnoreCase ("BendLine")) continue;
+        list->add (f);
+        menu.addItem (list->size(), n);
+    }
+    menu.addSeparator();
+    menu.addItem (100000, "Browse for a .vst3 file...");
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&instBtn),
+                        [this, list, safe = juce::Component::SafePointer<BendLineEditor> (this)] (int r)
+                        {
+                            if (safe == nullptr || r == 0) return;
+                            if (r == 100000)
+                            {
+                                chooser = std::make_unique<juce::FileChooser> ("Pick a VST3 plugin", juce::File ("C:\\Program Files\\Common Files\\VST3"), "*.vst3", false);
+                                chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::canSelectDirectories,
+                                                      [safe] (const juce::FileChooser& fc)
+                                                      {
+                                                          if (safe != nullptr && fc.getResult().exists()) safe->proc.loadHostedFile (fc.getResult());
+                                                      });
+                                return;
+                            }
+                            proc.loadHostedFile ((*list)[r - 1]);
+                        });
 }
 
 void BendLineEditor::setTool (bool bend)
@@ -156,6 +250,12 @@ void BendLineEditor::setTool (bool bend)
 
 void BendLineEditor::updateHint()
 {
+    if (proc.followMode())
+    {
+        hint.setText ("FL piano roll mode: write your notes in FL. Here, use the BEND tool: click a note to add a point, drag to bend, right-click a point to delete it. Set Loop = your pattern length.",
+                      juce::dontSendNotification);
+        return;
+    }
     hint.setText (bendBtn.getToggleState()
                       ? "BEND tool: click a note to add a point, drag points to shape the bend, right-click a point to delete it.  Mouse wheel scrolls, Shift+wheel moves in time, Ctrl+wheel zooms."
                       : "NOTE tool: double-click to add a note, drag to move, drag the right edge to resize, right-click to delete.  Then switch to BEND and draw the line.",
@@ -196,6 +296,13 @@ void BendLineEditor::timerCallback()
     const bool playing = proc.hostPlaying.load();
     if (playing || wasPlaying) roll.repaint();
     wasPlaying = playing;
+    const int serial = proc.learnSerial.load();
+    if (serial != lastSerial)
+    {
+        if (lastSerial == 0 || roll.selected() == nullptr) roll.centerOnNotes();
+        lastSerial = serial;
+        roll.repaint();
+    }
 }
 
 void BendLineEditor::paint (juce::Graphics& g)
@@ -221,40 +328,54 @@ void BendLineEditor::resized()
     redoBtn.setBounds (r1.removeFromLeft (60));
     clearBtn.setBounds (r1.removeFromLeft (80));
     r1.removeFromLeft (16);
-    labels[0]->setBounds (r1.removeFromLeft (36));
+    labels[1]->setBounds (r1.removeFromLeft (36));
     gridBox.setBounds (r1.removeFromLeft (70));
     r1.removeFromLeft (12);
     snapBtn.setBounds (r1.removeFromLeft (150));
     smoothBtn.setBounds (r1.removeFromLeft (130));
 
     area.removeFromTop (6);
+    auto rI = area.removeFromTop (30);
+    labels[0]->setBounds (rI.removeFromLeft (80));
+    instBtn.setBounds (rI.removeFromLeft (360));
+    rI.removeFromLeft (10);
+    showBtn.setBounds (rI.removeFromLeft (170));
+    rI.removeFromLeft (6);
+    unloadBtn.setBounds (rI.removeFromLeft (80));
+
+    area.removeFromTop (6);
     auto r2 = area.removeFromTop (30);
-    labels[1]->setBounds (r2.removeFromLeft (210));
+    labels[2]->setBounds (r2.removeFromLeft (72));
+    sourceBox.setBounds (r2.removeFromLeft (150));
+    r2.removeFromLeft (14);
+    labels[3]->setBounds (r2.removeFromLeft (190));
     rangeSlider.setBounds (r2.removeFromLeft (90));
     r2.removeFromLeft (14);
     modeBox.setBounds (r2.removeFromLeft (150));
     r2.removeFromLeft (14);
-    labels[2]->setBounds (r2.removeFromLeft (84));
+    labels[4]->setBounds (r2.removeFromLeft (84));
     channelSlider.setBounds (r2.removeFromLeft (80));
-    r2.removeFromLeft (14);
-    labels[3]->setBounds (r2.removeFromLeft (36));
-    lengthBox.setBounds (r2.removeFromLeft (84));
-    r2.removeFromLeft (14);
-    rpnBtn.setBounds (r2.removeFromLeft (180));
 
     area.removeFromTop (6);
     auto r3 = area.removeFromTop (30);
-    labels[4]->setBounds (r3.removeFromLeft (56));
-    velSlider.setBounds (r3.removeFromLeft (190));
+    labels[5]->setBounds (r3.removeFromLeft (36));
+    lengthBox.setBounds (r3.removeFromLeft (84));
     r3.removeFromLeft (14);
+    rpnBtn.setBounds (r3.removeFromLeft (170));
+    r3.removeFromLeft (14);
+    labels[6]->setBounds (r3.removeFromLeft (56));
+    velSlider.setBounds (r3.removeFromLeft (190));
+
+    area.removeFromTop (6);
+    auto r4 = area.removeFromTop (30);
     for (auto& b : presetBtns)
     {
-        b.setBounds (r3.removeFromLeft (64));
-        r3.removeFromLeft (4);
+        b.setBounds (r4.removeFromLeft (68));
+        r4.removeFromLeft (4);
     }
-    r3.removeFromLeft (10);
-    labels[5]->setBounds (r3.removeFromLeft (150));
-    amountSlider.setBounds (r3.removeFromLeft (170));
+    r4.removeFromLeft (14);
+    labels[7]->setBounds (r4.removeFromLeft (150));
+    amountSlider.setBounds (r4.removeFromLeft (190));
 
     hint.setBounds (area.removeFromBottom (22));
     area.removeFromTop (6);
