@@ -1,0 +1,41 @@
+name: Build BendLine
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build -A x64
+
+      - name: Engine tests
+        run: |
+          cmake --build build --config Release --target EngineTests
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Build VST3
+        run: cmake --build build --config Release --target BendLine_VST3
+
+      - name: Check that the VST3 exists
+        shell: pwsh
+        run: |
+          $dll = "build/BendLine_artefacts/Release/VST3/BendLine.vst3/Contents/x86_64-win/BendLine.vst3"
+          if (-not (Test-Path $dll)) { Write-Error "VST3 binary missing"; exit 1 }
+
+      - name: pluginval (does not block)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip" -OutFile pluginval.zip
+          Expand-Archive pluginval.zip -DestinationPath pv
+          $exe = Get-ChildItem -Recurse pv -Filter pluginval.exe | Select-Object -First 1
+          & $exe.FullName --strictness-level 5 --skip-gui-tests --validate-in-process "build/BendLine_artefacts/Release/VST3/BendLine.vst3"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BendLine-Windows-VST3
+          path: build/BendLine_artefacts/Release/VST3/
+          if-no-files-found: error
